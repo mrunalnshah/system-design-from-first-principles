@@ -155,13 +155,16 @@ All tools live in `.site/tools/`, are reached through `.site/tools/cli.ts`, and 
 ### TOOL-14 Dependency audit
 - Trigger: third-party dependencies; the 7-day cooldown (specs/stack.md)
 - Commands: `<tools> audit`
-- Does: runs `npm audit --audit-level=high`; checks every version in package-lock.json was published at least 7 days before the lockfile change (registry `time` data); writes a CycloneDX SBOM with `npm sbom --sbom-format cyclonedx` for each release; checks licences in two tiers (CR-0004): code shipped to readers (KaTeX, @panzoom/panzoom, @fontsource-variable/* and their dependencies) must be MIT, ISC, BSD-2/3-Clause, Apache-2.0, OFL-1.1, 0BSD, BlueOak-1.0.0 or CC0-1.0; build and development tools may also be MPL-2.0, LGPL-3.0-or-later, PSF-2.0 or FSL-1.1-Apache-2.0; anything else (GPL, AGPL, SSPL, unknown) fails. The cooldown check covers lockfile entries that are new or changed against a base commit (`--base <git-ref>`).
+- Does: runs `npm audit --audit-level=high`; checks every version in package-lock.json was published at least 7 days before the lockfile change (registry `time` data); writes a CycloneDX SBOM with `npm sbom --sbom-format cyclonedx` for each release; checks licences in two tiers (CR-0004): code shipped to readers (KaTeX, @panzoom/panzoom, @fontsource-variable/* and their dependencies) must be MIT, ISC, BSD-2/3-Clause, Apache-2.0, OFL-1.1, 0BSD, BlueOak-1.0.0 or CC0-1.0; build and development tools may also be MPL-2.0, LGPL-3.0-or-later, PSF-2.0 or FSL-1.1-Apache-2.0; anything else (GPL, AGPL, SSPL, unknown) fails. The cooldown check covers lockfile entries that are new or changed against a base commit (`--base <git-ref>`). A security fix inside the cooldown passes only on a recorded exception (CR-0014): its name in `.site/.npmrc`'s `min-release-age-exclude` and its exact `name@version` in specs/stack.md's "Cooldown exceptions", whose rows are checked on every run against today (remove-after date, still in the lockfile).
 - Builds on: npm 11.20.0 built-ins
 - Runs: CI (weekly scheduled run as well)
-- Built in: T-00.06
+- Built in: T-00.10 (exceptions added by CR-0014)
 - Acceptance:
   - TOOL-14.AC1: Given a lockfile entry published 2 days before the change, when `audit` runs, then it fails naming the package.
   - TOOL-14.AC2: Given a dependency with licence GPL-3.0, when `audit` runs, then it fails naming the package.
+  - TOOL-14.AC3: Given a lockfile entry published 2 days before the change, excluded in `.npmrc` and recorded for that exact version in stack.md, when `audit` runs, then it passes with a note naming the exception; with either half missing, or another version recorded, it fails as in AC1. (CR-0014)
+  - TOOL-14.AC4: Given a `min-release-age-exclude` value with no row in stack.md, or one that isn't a plain package name, when `audit` runs, then it fails naming the value. (CR-0014)
+  - TOOL-14.AC5: Given a recorded exception, when `audit` runs after its version is 7 days old, then it notes the exception can be removed; after its remove-after date, or once its version has left the lockfile, it fails. (CR-0014)
 
 ### TOOL-15 Build-message harness
 - Trigger: NFR-013, REQ-CNT-007, contracts/build-messages.md

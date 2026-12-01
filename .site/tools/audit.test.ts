@@ -54,6 +54,95 @@ describe("cooldown", () => {
   });
 });
 
+/**
+ * Adds the two halves of a cooldown exception (CR-0014) to a test repository: the .npmrc lines and stack.md's table.
+ * A row is "id" (removed after 2026-12-03) or [id, remove-after date].
+ */
+function withException(root: string, npmrc: string[], rows: (string | [string, string])[], opts: { eol?: string; heading?: string } = {}): string {
+  const eol = opts.eol ?? "\n";
+  writeFileSync(join(root, ".site/.npmrc"), ["min-release-age=7", ...npmrc.map((n) => `min-release-age-exclude[]=${n}`), ""].join(eol));
+  mkdirSync(join(root, "specs"), { recursive: true });
+  const row = (r: string | [string, string]) => (typeof r === "string" ? [r, "2026-12-03"] : r);
+  const table = [`${opts.heading ?? "###"} Cooldown exceptions`, "| Package | Why | Recorded | Remove after |", "|---|---|---|---|", ...rows.map(row).map(([id, date]) => `| ${id} | GHSA-test | 2026-11-26 | ${date} |`)];
+  writeFileSync(join(root, "specs/stack.md"), ["## Supply-chain settings", "- `.npmrc`: …", "", ...table, "", "## Upgrade policy", "| `left-pad@1.3.0` | a table under the next heading | x | 2099-01-01 |", ""].join(eol));
+  return root;
+}
+
+describe("cooldown exceptions (CR-0014)", () => {
+  const base = { "cross-spawn": { version: "7.0.6", license: "MIT" } };
+  const fixed = { "cross-spawn": { version: "7.1.2", license: "MIT" } };
+  const young = () => new Date(changedAt.getTime() - 2 * day);
+  /** Two days after the change: the exception is still due. */
+  const now = new Date(changedAt.getTime() + 2 * day);
+
+  // @req TOOL-14.AC3
+  it("passes a security fix inside the cooldown when .npmrc excludes it and stack.md records that exact version", () => {
+    const root = withException(repo(fixed), ["cross-spawn"], ["`cross-spawn@7.1.2`"]);
+    const r = audit({ root, baseLockfile: lockfile(base), changedAt, now, advisories: none, publishTime: young });
+    expect(r.problems).toEqual([]);
+    expect(r.notes.join("\n")).toMatch(/cross-spawn@7\.1\.2.*cooldown exception.*specs\/stack\.md/);
+  });
+
+  // @req TOOL-14.AC3
+  it("still fails when only one half is there, or the recorded version isn't the one in the lockfile", () => {
+    const cases: [string[], string[]][] = [
+      [["cross-spawn"], []], // excluded, never recorded
+      [[], ["`cross-spawn@7.1.2`"]], // recorded, but npm would still refuse it
+      [["cross-spawn"], ["`cross-spawn@7.1.0`"]], // recorded for another version
+    ];
+    for (const [npmrc, rows] of cases) {
+      const r = audit({ root: withException(repo(fixed), npmrc, rows), baseLockfile: lockfile(base), changedAt, now, advisories: none, publishTime: young });
+      expect(r.problems.join("\n"), JSON.stringify([npmrc, rows])).toMatch(/cross-spawn@7\.1\.2 was published 2 days before/);
+    }
+  });
+
+  it("reads scoped names, CRLF files and another heading level, and ignores a row under the next heading", () => {
+    const scoped = { "@scope/tool": { version: "1.2.3", license: "MIT" } };
+    const root = withException(repo(scoped), ["@scope/tool"], ["`@scope/tool@1.2.3`"], { eol: "\r\n", heading: "##" });
+    const r = audit({ root, baseLockfile: lockfile({ "@scope/tool": { version: "1.2.2", license: "MIT" } }), changedAt, now, advisories: none, publishTime: young });
+    expect(r.problems).toEqual([]);
+    // The row under "## Upgrade policy" isn't an exception: left-pad, excluded, still has no row.
+    const outside = audit({ root: withException(repo(base), ["left-pad"], []), baseLockfile: lockfile(base), changedAt, now, advisories: none, publishTime: young });
+    expect(outside.problems.join("\n")).toMatch(/left-pad is in min-release-age-exclude.*no row/);
+  });
+
+  // @req TOOL-14.AC4
+  it("fails on an unrecorded or unclear exception in .npmrc, even with nothing new in the lockfile", () => {
+    const cases: [string, RegExp][] = [
+      ["left-pad", /left-pad is in min-release-age-exclude.*no row.*Cooldown exceptions/],
+      ["left-pad ; why", /left-pad is in min-release-age-exclude.*no row/], // npm drops the comment, so must the audit
+      ["cross-*", /"cross-\*".*isn't a plain package name/],
+      ['"left-pad"', /"\"left-pad\"".*isn't a plain package name/],
+    ];
+    for (const [value, expected] of cases) {
+      const r = audit({ root: withException(repo(base), [value], []), baseLockfile: lockfile(base), changedAt, now, advisories: none, publishTime: young });
+      expect(r.problems.join("\n"), value).toMatch(expected);
+    }
+  });
+
+  // @req TOOL-14.AC5
+  it("says to remove an exception once today is past the cooldown, measured from today rather than the lockfile change, even with no base", () => {
+    const root = withException(repo(fixed), ["cross-spawn"], ["`cross-spawn@7.1.2`"]);
+    // Published 2 days before the lockfile changed (so it needed the exception), and today is 6 days after the change.
+    const later = new Date(changedAt.getTime() + 6 * day);
+    for (const baseLockfile of [lockfile(fixed), undefined]) {
+      const r = audit({ root, baseLockfile, changedAt, now: later, advisories: none, publishTime: young });
+      expect(r.problems).toEqual([]);
+      expect(r.notes.join("\n")).toMatch(/cross-spawn@7\.1\.2 is now past the cooldown: remove its min-release-age-exclude line/);
+    }
+  });
+
+  // @req TOOL-14.AC5
+  it("fails once a row's remove-after date has passed, or its version has left the lockfile", () => {
+    const stale = withException(repo(fixed), ["cross-spawn"], [["`cross-spawn@7.1.2`", "2026-11-27"]]);
+    const r = audit({ root: stale, changedAt, now, advisories: none, publishTime: young });
+    expect(r.problems.join("\n")).toMatch(/cross-spawn@7\.1\.2's cooldown exception was to be removed after 2026-11-27/);
+    const moved = withException(repo({ "cross-spawn": { version: "7.1.3", license: "MIT" } }), ["cross-spawn"], ["`cross-spawn@7.1.2`"]);
+    const m = audit({ root: moved, changedAt, now, advisories: none, publishTime: () => new Date(changedAt.getTime() - 30 * day) });
+    expect(m.problems.join("\n")).toMatch(/cross-spawn@7\.1\.2 has a cooldown exception but isn't in the lockfile any more/);
+  });
+});
+
 describe("licences", () => {
   // @req TOOL-14.AC2
   it("fails on a GPL-3.0 dependency, naming the package", () => {

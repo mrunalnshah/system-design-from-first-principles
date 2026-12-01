@@ -2,7 +2,8 @@
  * TOOL-14 Dependency audit (plan/tools.md, specs/stack.md#supply-chain-settings):
  * 1. known vulnerabilities: `npm audit` at level high or worse;
  * 2. release-age cooldown: every lockfile entry that's new or changed against a base commit was
- *    published at least 7 days before the lockfile change;
+ *    published at least 7 days before the lockfile change, unless it's a recorded security-fix exception
+ *    (CR-0014: listed in .site/.npmrc's min-release-age-exclude and in specs/stack.md's "Cooldown exceptions");
  * 3. licences, in two tiers (CR-0004): code shipped to readers must be permissive; build and
  *    development tools may also use a short list of weak-copyleft or source-available licences.
  * The network-facing parts are injectable, so tests never touch the registry.
@@ -20,6 +21,8 @@ export type AuditOptions = {
   baseLockfile?: string;
   /** When the lockfile changed (the moment the new versions were chosen). Defaults to now. */
   changedAt?: Date;
+  /** Today, for the cooldown exceptions' remove-after dates and ages (CR-0014). Defaults to now. */
+  now?: Date;
   /** Publish time of `name@version`, or undefined if unknown. Defaults to the npm registry. */
   publishTime?: (name: string, version: string) => Date | undefined;
   /** High or critical advisories as `name: title`. Defaults to `npm audit --json`. */
@@ -58,6 +61,79 @@ function git(root: string, args: string[]): string {
 
 export const COOLDOWN_DAYS = 7;
 
+/** One row of stack.md's "Cooldown exceptions": the exact version allowed early, and the date to remove it by. */
+export type CooldownException = { name: string; version: string; removeAfter?: string };
+
+/**
+ * The cooldown exceptions (CR-0014, specs/stack.md#supply-chain-settings): every value `.site/.npmrc` gives
+ * `min-release-age-exclude` (npm then installs any version of that name inside the cooldown), and the rows of stack.md's
+ * table "Cooldown exceptions" (`name@version` in the first column, the remove-after date in the last). A young version
+ * passes only when it's in both. Either file missing means no exceptions.
+ */
+export function cooldownExceptions(root: string): { excluded: string[]; recorded: CooldownException[] } {
+  const read = (rel: string) => { try { return readFileSync(join(root, rel), "utf8").replace(/\r\n/g, "\n"); } catch { return ""; } };
+  // Every line with the key, whatever follows: npm's ini parser drops a trailing `;` or `#` comment, so this does too.
+  const excluded = [...read(".site/.npmrc").matchAll(/^\s*min-release-age-exclude(?:\[\])?\s*=(.*)$/gm)].map((m) => m[1]!.replace(/\s[;#].*$/, "").trim());
+  const stack = read("specs/stack.md");
+  const at = stack.search(/^#+ Cooldown exceptions\s*$/m);
+  const lines = at < 0 ? [] : stack.slice(at).split("\n").slice(1);
+  const end = lines.findIndex((l) => /^#+ /.test(l));
+  const section = end < 0 ? lines : lines.slice(0, end);
+  // Only the table's rows: the lines after its |---| separator.
+  const separator = section.findIndex((l) => /^\|(\s*:?-+:?\s*\|)+\s*$/.test(l));
+  const rows = separator < 0 ? [] : section.slice(separator + 1).filter((l) => l.startsWith("|"));
+  const recorded = rows.flatMap((row) => {
+    const cells = row.split("|").slice(1, -1).map((c) => c.trim());
+    const id = /^`?((?:@[\w.-]+\/)?[\w.-]+)@(\d[\w.+-]*)`?$/.exec(cells[0] ?? "");
+    return id ? [{ name: id[1]!, version: id[2]!, removeAfter: /^\d{4}-\d{2}-\d{2}$/.exec(cells.at(-1) ?? "")?.[0] }] : [];
+  });
+  return { excluded, recorded };
+}
+
+/** Whether a young `name@version` may pass on a recorded exception: npm excludes its name and stack.md records that version. */
+function excepted(exceptions: ReturnType<typeof cooldownExceptions>, name: string, version: string): boolean {
+  return exceptions.excluded.includes(name) && exceptions.recorded.some((r) => r.name === name && r.version === version);
+}
+
+/**
+ * The exceptions' own checks, on every audit (scheduled runs too, which have no base), against today: each `.npmrc`
+ * value is a plain package name with a row; each row's version is still in the lockfile and its remove-after date
+ * hasn't passed (a problem, so a stale exception fails the Monday run); and a row whose version is past the cooldown
+ * gets a note to remove it. While an exception stays, npm installs any version of that name early on the author's
+ * computer, so it must not outlive its reason.
+ */
+function exceptionChecks(
+  exceptions: ReturnType<typeof cooldownExceptions>,
+  lock: Lock,
+  publishTime: (name: string, version: string) => Date | undefined,
+  now: Date,
+): { problems: string[]; notes: string[] } {
+  const problems: string[] = [];
+  const notes: string[] = [];
+  const remove = "remove its min-release-age-exclude line in .site/.npmrc and its row in specs/stack.md";
+  for (const value of exceptions.excluded) {
+    if (!/^(@[\w.-]+\/)?[\w.-]+$/.test(value)) problems.push(`min-release-age-exclude has "${value}" (.site/.npmrc), which isn't a plain package name: an exception covers one package (CR-0014).`);
+    else if (!exceptions.recorded.some((r) => r.name === value))
+      problems.push(`${value} is in min-release-age-exclude (.site/.npmrc) but has no row in specs/stack.md's "Cooldown exceptions": record why, for which version, and when it can be removed (CR-0014).`);
+  }
+  const today = now.toISOString().slice(0, 10);
+  for (const r of exceptions.recorded) {
+    const id = `${r.name}@${r.version}`;
+    if (![...lock.entries].some(([path, e]) => (e.name ?? nameOf(path)) === r.name && e.version === r.version)) {
+      problems.push(`${id} has a cooldown exception but isn't in the lockfile any more: ${remove}.`);
+      continue;
+    }
+    if (!r.removeAfter) problems.push(`${id}'s cooldown exception has no remove-after date (yyyy-mm-dd) in specs/stack.md.`);
+    else if (today > r.removeAfter) problems.push(`${id}'s cooldown exception was to be removed after ${r.removeAfter}: ${remove}.`);
+    else {
+      const published = publishTime(r.name, r.version);
+      if (published && (now.getTime() - published.getTime()) / 86_400_000 >= COOLDOWN_DAYS)
+        notes.push(`${id} is now past the cooldown: ${remove} (due after ${r.removeAfter}).`);
+    }
+  }
+  return { problems, notes };
+}
+
 /** Runs all three checks; `ok` only when there are no problems. Notes explain anything skipped. */
 export function audit(opts: AuditOptions): AuditResult {
   const problems: string[] = [];
@@ -71,22 +147,29 @@ export function audit(opts: AuditOptions): AuditResult {
     problems.push(`npm audit couldn't run, so vulnerabilities weren't checked: ${e instanceof Error ? e.message : String(e)}`);
   }
 
-  // 2. Cooldown for new or changed entries.
+  // 2. Cooldown for new or changed entries, with the recorded exceptions (CR-0014).
+  const exceptions = cooldownExceptions(opts.root);
+  const publishTime = opts.publishTime ?? registryPublishTime();
   if (opts.baseLockfile === undefined) notes.push("Cooldown check skipped: no base lockfile to compare with (pass --base <git-ref>).");
   else {
     const base = parseLockfile(opts.baseLockfile);
     const changed = [...lock.entries].filter(([path, e]) => base.entries.get(path)?.version !== e.version);
     const changedAt = opts.changedAt ?? new Date();
-    const publishTime = opts.publishTime ?? registryPublishTime();
     for (const [path, e] of changed) {
       const name = e.name ?? nameOf(path);
       const published = publishTime(name, e.version);
       if (!published) { problems.push(`${name}@${e.version}: its publish time couldn't be found, so the ${COOLDOWN_DAYS}-day cooldown can't be checked.`); continue; }
       const ageDays = (changedAt.getTime() - published.getTime()) / 86_400_000;
-      if (ageDays < COOLDOWN_DAYS) problems.push(`${name}@${e.version} was published ${Math.floor(ageDays)} days before the lockfile change; the cooldown is ${COOLDOWN_DAYS} days (specs/stack.md).`);
+      if (ageDays >= COOLDOWN_DAYS) continue;
+      if (excepted(exceptions, name, e.version))
+        notes.push(`${name}@${e.version} is ${Math.floor(ageDays)} days old, inside the cooldown, and passes on its recorded cooldown exception (specs/stack.md, "Cooldown exceptions").`);
+      else problems.push(`${name}@${e.version} was published ${Math.floor(ageDays)} days before the lockfile change; the cooldown is ${COOLDOWN_DAYS} days (specs/stack.md).`);
     }
     notes.push(`Cooldown checked for ${changed.length} new or changed lockfile ${changed.length === 1 ? "entry" : "entries"}.`);
   }
+  const checked = exceptionChecks(exceptions, lock, publishTime, opts.now ?? new Date());
+  problems.push(...checked.problems);
+  notes.push(...checked.notes);
 
   // 3. Licences, two tiers (CR-0004).
   const shipped = shippedClosure(lock);

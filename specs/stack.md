@@ -74,6 +74,17 @@ Actions are pinned to full commit SHAs in the workflow, with the tag in a commen
 - Dependabot (GitHub, free) groups weekly updates, with `cooldown: default-days: 7`. T-00.01 confirms the exact key in GitHub's docs.
 - CI runs `npm audit --audit-level=high` and gitleaks on every push.
 
+### Cooldown exceptions
+A security fix that's younger than the 7-day cooldown is allowed only with a row here **and** a
+`min-release-age-exclude[]=<name>` line in `.site/.npmrc`; the audit (TOOL-14, CR-0014) checks both, for the exact
+version. Keep it short-lived: while the line is there, npm installs *any* new version of that package on the author's
+computer without waiting (the audit still stops one from being published). The audit notes when the version is past
+the cooldown and fails once the date in the last column has passed, so remove the row and the `.npmrc` line then.
+
+| Package | Why | Recorded | Remove after |
+|---|---|---|---|
+| `cross-spawn@7.1.2` | Command injection on Windows: GHSA-ghv9-86vm-4v8m (critical, batch files; fixed in 7.1.0) and [GHSA-w3gc-668g-rf8f](https://github.com/moxystudio/node-cross-spawn/security/advisories/GHSA-w3gc-668g-rf8f) (high, a command that isn't a plain program name or path; fixed in 7.1.1; a repository advisory npm audit doesn't know); 7.1.2 also fixes 7.1.0's regression for batch files found in PATH. Only through ESLint (a development tool, never shipped). Published 2026-11-29 | 2026-12-01 | 2026-12-06 |
+
 ## Upgrade policy
 - Monthly, or when Dependabot opens a pull request: the AI agent updates one group at a time, and every CI check must pass before merging.
 - Major versions (Astro, Node, TypeScript) need an ADR and a phase-end review.
